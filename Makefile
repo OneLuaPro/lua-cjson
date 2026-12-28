@@ -8,7 +8,8 @@
 ## USE_INTERNAL_FPCONV:     Use builtin strtod/dtoa for numeric conversions.
 ## IEEE_BIG_ENDIAN:         Required on big endian architectures.
 ## MULTIPLE_THREADS:        Must be set when Lua CJSON may be used in a
-##                          multi-threaded application. Requries _pthreads_.
+##                          multi-threaded application. Requires _pthreads_
+##                          (Windows: uses the locks of the system).
 
 ##### Build defaults #####
 LUA_VERSION =       5.1

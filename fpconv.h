@@ -7,7 +7,7 @@
 # define FPCONV_G_FMT_BUFSIZE   32
 
 #ifdef USE_INTERNAL_FPCONV
-#ifdef MULTIPLE_THREADS
+#if defined(MULTIPLE_THREADS) && !defined(_WIN32)
 #include "dtoa_config.h"
 #include <unistd.h>
 static inline void fpconv_init()

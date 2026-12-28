@@ -78,11 +78,14 @@ else()
     endif()
 
     if(MULTIPLE_THREADS)
-        set(CMAKE_THREAD_PREFER_PTHREAD TRUE)
-        find_package(Threads REQUIRED)
-        if(NOT CMAKE_USE_PTHREADS_INIT)
-            message(FATAL_ERROR
-                    "Pthreads not found - required by MULTIPLE_THREADS option")
+        # Windows uses its own locks (see dtoa_config.h), all others pthreads.
+        if(NOT WIN32)
+            set(CMAKE_THREAD_PREFER_PTHREAD TRUE)
+            find_package(Threads REQUIRED)
+            if(NOT CMAKE_USE_PTHREADS_INIT)
+                message(FATAL_ERROR
+                        "Pthreads not found - required by MULTIPLE_THREADS option")
+            endif()
         endif()
         add_definitions(-DMULTIPLE_THREADS)
     endif()

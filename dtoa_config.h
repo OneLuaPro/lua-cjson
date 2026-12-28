@@ -43,6 +43,29 @@ static void *xmalloc(size_t size)
 
 /* Enable locking to support multi-threaded applications */
 
+#ifdef _WIN32
+
+/* Slim reader/writer locks need no initialisation, no cleanup and no extra
+ * library. They are available since Windows Vista. */
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+static SRWLOCK private_dtoa_lock[2] = {
+    SRWLOCK_INIT,
+    SRWLOCK_INIT
+};
+
+/* set_max_dtoa_threads() is never called on Windows: all threads share one
+ * memory pool, which is protected by the locks. */
+#define dtoa_get_threadno()     1
+
+#define ACQUIRE_DTOA_LOCK(n)    AcquireSRWLockExclusive(&private_dtoa_lock[n])
+#define FREE_DTOA_LOCK(n)       ReleaseSRWLockExclusive(&private_dtoa_lock[n])
+
+#else   /* !_WIN32 */
+
 #include <pthread.h>
 
 static pthread_mutex_t private_dtoa_lock[2] = {
@@ -69,6 +92,8 @@ set_max_dtoa_threads(unsigned int n);
         abort();                                                    \
     }                                                               \
 } while (0)
+
+#endif  /* !_WIN32 */
 
 #endif  /* MULTIPLE_THREADS */
 

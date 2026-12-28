@@ -159,7 +159,10 @@ portability and is disabled by default.
 USE_INTERNAL_FPCONV:: Enable internal number conversion routines.
 IEEE_BIG_ENDIAN:: Must be set on big endian architectures.
 MULTIPLE_THREADS:: Must be set if Lua CJSON may be used in a
-  multi-threaded application. Requires the _pthreads_ library.
+  multi-threaded application, for example with Lua Lanes. Without it,
+  threads which convert numbers at the same time crash the process.
+  Windows uses its own locks, all other platforms require the _pthreads_
+  library. +tests/lanes.lua+ checks a build.
 
 
 API (Functions)
