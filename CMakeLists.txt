@@ -98,6 +98,33 @@ if(NOT HAVE_ISINF)
     add_definitions(-DUSE_INTERNAL_ISINF)
 endif()
 
+# ------------------------------------------------------------------------------
+# cjson._VERSION and the version in the documentation: the last tag of upstream
+# without the commits of this fork (2.1.0.20-4-g0123abc -> 2.1.0.20)
+set(CJSON_VERSION "")
+find_package(Git)
+if(Git_FOUND)
+  execute_process(
+    COMMAND ${GIT_EXECUTABLE} describe --tags --match "[0-9]*" --exclude "*-g*"
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    OUTPUT_VARIABLE CJSON_VERSION
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+  )
+  string(REGEX MATCH "^[0-9]+(\\.[0-9]+)*" CJSON_VERSION "${CJSON_VERSION}")
+endif()
+if(CJSON_VERSION)
+  add_definitions(-DCJSON_VERSION="${CJSON_VERSION}")
+else()
+  # Without tags: the version in lua_cjson.c
+  message(WARNING "No Git tag found, the version number may be too old.")
+  file(STRINGS lua_cjson.c CJSON_VERSION
+    REGEX "^#define CJSON_VERSION " LIMIT_COUNT 1)
+  string(REGEX REPLACE "^[^\"]*\"([^\"]*)\".*$" "\\1"
+    CJSON_VERSION "${CJSON_VERSION}")
+endif()
+message(STATUS "lua-cjson version     : ${CJSON_VERSION}")
+
 set(_MODULE_LINK "${CMAKE_THREAD_LIBS_INIT}")
 get_filename_component(_lua_lib_dir ${LUA_LIBRARY} PATH)
 
@@ -129,9 +156,38 @@ add_library(cjson SHARED lua_cjson.c strbuf.c ${FPCONV_SOURCES})
 target_include_directories(cjson PRIVATE ${LIBLUA_INCLUDEDIR})
 set_target_properties(cjson PROPERTIES PREFIX "")
 target_link_libraries(cjson ${_MODULE_LINK})
+
+# ------------------------------------------------------------------------------
+# Documentation (Pandoc)
+# lua-cjson.html = doc/lua-cjson.md.in + additions described in README.md. The
+# filter doc/lua-cjson.lua joins them and compares them with lua_cjson.c.
+find_program(PANDOC_EXECUTABLE pandoc DOC "Path to pandoc executable")
+if(NOT PANDOC_EXECUTABLE)
+  message(FATAL_ERROR "Pandoc not found, it is needed to create lua-cjson.html.")
+endif()
+set(DOC_SOURCE "${PROJECT_BINARY_DIR}/lua-cjson.md")
+configure_file(doc/lua-cjson.md.in "${DOC_SOURCE}" @ONLY)
+set(CJSON_HTML "${PROJECT_BINARY_DIR}/lua-cjson.html")
+add_custom_command(
+  OUTPUT "${CJSON_HTML}"
+  COMMAND ${PANDOC_EXECUTABLE} "${DOC_SOURCE}"
+  -f gfm -t html5 -s --metadata title=lua-cjson --metadata lang=en
+  --metadata readme=README.md --metadata source=lua_cjson.c
+  --lua-filter doc/lua-cjson.lua --toc --toc-depth=2
+  --embed-resources --css doc/lua-cjson.css -o "${CJSON_HTML}"
+  DEPENDS "${DOC_SOURCE}" README.md lua_cjson.c
+  doc/lua-cjson.lua doc/lua-cjson.css
+  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+  COMMENT "Converting lua-cjson.md to lua-cjson.html"
+  VERBATIM
+)
+add_custom_target(lua_cjson_doc ALL DEPENDS "${CJSON_HTML}")
+
+# ------------------------------------------------------------------------------
+# Install
 install(TARGETS cjson RUNTIME DESTINATION ${INSTALL_TOP_CDIR})
 install(DIRECTORY lua/cjson DESTINATION ${INSTALL_TOP_LDIR})
 install(DIRECTORY tests DESTINATION ${INSTALL_DOCDIR})	# "/" omits leading dir
-install(DIRECTORY doc/ DESTINATION ${INSTALL_DOCDIR})	# "/" omits leading dir
+install(FILES "${CJSON_HTML}" DESTINATION ${INSTALL_DOCDIR})
 
 # vi:ai et sw=4 ts=4:

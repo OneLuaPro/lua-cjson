@@ -1,0 +1,282 @@
+<!-- Source of lua-cjson.html. CMake fills in the version, doc/lua-cjson.lua
+     adds the functions described in README.md. The text below "Module" is
+     based on manual.adoc by Mark Pulford. -->
+
+# lua-cjson in OneLuaPro
+
+`cjson` converts Lua values to JSON and back. It is written in C and very fast. OneLuaPro contains version @CJSON_VERSION@ of the [fork by OpenResty](https://github.com/openresty/lua-cjson).
+
+```lua
+local cjson = require "cjson"
+
+local text = cjson.encode({ name = "Hamburg", height = 6, tags = { "port", "city" } })
+print(text)          --> {"name":"Hamburg","height":6,"tags":["port","city"]}, in any order
+
+local value = cjson.decode('{"name":"Berlin","height":34,"mayor":null}')
+print(value.name)                    --> Berlin
+print(value.height)                  --> 34
+print(value.mayor == cjson.null)     --> true
+```
+
+Both functions raise an error for invalid data. The functions of `cjson.safe` return `nil` and a message instead:
+
+```lua
+local cjson = require "cjson.safe"
+
+local value, message = cjson.decode("[1, 2")
+if not value then
+   print(message)    --> Expected comma or array end but found T_END at character 6
+end
+```
+
+A file with a readable layout and a fixed order of the keys:
+
+```lua
+local cjson = require "cjson"
+
+cjson.encode_indent("  ")
+cjson.encode_sort_keys(true)
+cjson.encode_escape_forward_slash(false)
+
+local file = assert(io.open("settings.json", "w"))
+file:write(cjson.encode({ url = "https://www.lua.org/", retries = 3 }), "\n")
+file:close()
+```
+
+## Points to note
+
+- An empty table becomes `{}`. For an empty array use [empty_array](#empty_array), [array_mt](#array_mt) or [encode_empty_table_as_object](#encode_empty_table_as_object).
+- JSON `null` becomes [cjson.null](#null) and not `nil`, because a Lua table cannot contain `nil`.
+- Numbers are written with 14 significant digits, see [encode_number_precision](#encode_number_precision).
+- `/` is written as `\/`, see [encode_escape_forward_slash](#encode_escape_forward_slash).
+- The options apply to all users of the module in the same Lua state. A library should use its own copy, see [new](#new).
+
+## Differences to OpenResty
+
+OneLuaPro corrects some errors of version @CJSON_VERSION@. Scripts that also run with a module from another source should not rely on this:
+
+- Several [lanes](../lanes/index.html) can use the module at the same time. The original module can crash if it is built without support for threads.
+- Integers which do not fit into 64 bits are decoded as floats. The original module returns the largest or smallest integer instead.
+- A light userdata other than `cjson.null` and `cjson.empty_array` is an error. The original module writes invalid JSON.
+- An index of 2^31 or more makes an array excessively sparse, see [encode_sparse_array](#encode_sparse_array). The original module can lose values.
+- Metamethods and finalizers can call `encode` while `encode` is running. The original module mixes both texts or crashes.
+
+# Module
+
+```lua
+local cjson = require "cjson"
+local cjson_safe = require "cjson.safe"
+```
+
+The module `cjson` raises an error if a conversion fails. The module `cjson.safe` is identical, except that its functions `encode` and `decode` return `nil` and an error message in this case. Both modules have their own options.
+
+## new
+
+```lua
+local cjson2 = cjson.new()
+```
+
+Returns an independent copy of the module with default options and a buffer of its own. `new` of `cjson.safe` returns a copy of `cjson.safe`.
+
+# Decoding
+
+## decode
+
+```lua
+value = cjson.decode(json_text)
+```
+
+Converts a JSON text in UTF-8 to a Lua value or table. UTF-16 and UTF-32 are not supported.
+
+Double quotes, backslashes and NUL characters have to be escaped within strings, the text ends at the first NUL character. All escape codes are decoded, other bytes are taken over unchanged. The function does not check whether strings are valid UTF-8.
+
+Numbers without fraction and exponent are decoded as integers. Integers which do not fit into 64 bits become floats, like with `tonumber`.
+
+JSON `null` is decoded as light userdata with the value NULL, compare it with [cjson.null](#null).
+
+```lua
+value = cjson.decode('[ true, { "foo": "bar" } ]')
+-- Returns: { true, { foo = "bar" } }
+```
+
+The keys of a JSON object are always strings. After decoding `{"1":"a"}` the value is in `t["1"]` and not in `t[1]`.
+
+## decode_invalid_numbers
+
+```lua
+setting = cjson.decode_invalid_numbers([setting])
+-- "setting" must be a boolean. Default: false.
+```
+
+The JSON specification has no infinity, no NaN and no hexadecimal numbers.
+
+- `true`: Accept and decode these numbers. This is the default on other platforms than Windows.
+- `false`: Raise an error.
+
+The current setting is always returned. It is only changed if an argument is given.
+
+## decode_max_depth
+
+```lua
+depth = cjson.decode_max_depth([depth])
+-- "depth" must be a positive integer. Default: 1000.
+```
+
+`decode` raises an error if arrays and objects are nested deeper than this. This protects the application against a text that would exhaust the stack. The error may come earlier if Lua cannot allocate more objects on its stack.
+
+The current setting is always returned. It is only changed if an argument is given.
+
+# Encoding
+
+## encode
+
+```lua
+json_text = cjson.encode(value)
+```
+
+Converts a Lua value to a string with its JSON representation. Supported types are boolean, nil, number, string, table and the two light userdata [cjson.null](#null) and [cjson.empty_array](#empty_array). All other values raise an error, unless [encode_skip_unsupported_value_types](#encode_skip_unsupported_value_types) is enabled.
+
+```lua
+json_text = cjson.encode({ true, { foo = "bar" } })
+-- Returns: '[true,{"foo":"bar"}]'
+```
+
+The following characters are escaped within strings, all other bytes are taken over unchanged:
+
+- Control characters (ASCII 0 - 31)
+- Double quote (ASCII 34)
+- Forward slash (ASCII 47), see [encode_escape_forward_slash](#encode_escape_forward_slash)
+- Backslash (ASCII 92)
+- Delete (ASCII 127)
+
+JSON has to be UTF-8. The function does not check this. Convert binary data to text first, for example to Base64 with the module `mime` of LuaSocket.
+
+### Arrays and objects
+
+A table which only has positive integers as keys becomes a JSON array, every other table a JSON object. The keys of an object have to be numbers or strings, all other types raise an error. An empty table becomes an object, see [Points to note](#points-to-note).
+
+Missing elements of an array become `null`. If too many are missing, `encode` raises an error, see [encode_sparse_array](#encode_sparse_array).
+
+Two metamethods are used:
+
+- A table with `__len` becomes a JSON array of this length.
+- `__index` provides the missing elements of a JSON array.
+
+All other metamethods are ignored, `next` is used for objects.
+
+### Errors
+
+By default, the following values raise an error:
+
+- Infinity and NaN, see [encode_invalid_numbers](#encode_invalid_numbers)
+- Tables nested deeper than 1000 levels, see [encode_max_depth](#encode_max_depth)
+- Excessively sparse arrays, see [encode_sparse_array](#encode_sparse_array)
+
+## encode_invalid_numbers
+
+```lua
+setting = cjson.encode_invalid_numbers([setting])
+-- "setting" must be a boolean or "null". Default: false.
+```
+
+The JSON specification has no infinity and no NaN.
+
+- `true`: Write `Infinity`, `-Infinity` and `NaN` as in JavaScript. This is not valid JSON, but some libraries can read it.
+- `"null"`: Write `null`.
+- `false`: Raise an error.
+
+The current setting is always returned. It is only changed if an argument is given.
+
+## encode_keep_buffer
+
+```lua
+keep = cjson.encode_keep_buffer([keep])
+-- "keep" must be a boolean. Default: true.
+```
+
+- `true`: Keep the buffer for the next call of `encode`, which is faster. It grows to the largest size required and is freed with the module.
+- `false`: Free the buffer after each call.
+
+The current setting is always returned. It is only changed if an argument is given.
+
+## encode_max_depth
+
+```lua
+depth = cjson.encode_max_depth([depth])
+-- "depth" must be a positive integer. Default: 1000.
+```
+
+`encode` raises an error if tables are nested deeper than this. This protects the application against tables that contain themselves:
+
+```lua
+a = {}; a[1] = a
+```
+
+The current setting is always returned. It is only changed if an argument is given.
+
+## encode_number_precision
+
+```lua
+precision = cjson.encode_number_precision([precision])
+-- "precision" must be an integer between 1 and 16. Default: 14.
+```
+
+The number of significant digits of floats. Integers are always written completely. With 14 digits, `0.1 + 0.2` becomes `0.3`, but most floats lose their last digits. Even with 16 digits some floats are not exactly the same after decoding.
+
+The current setting is always returned. It is only changed if an argument is given.
+
+## encode_sparse_array
+
+```lua
+convert, ratio, safe = cjson.encode_sparse_array([convert[, ratio[, safe]]])
+-- "convert" must be a boolean. Default: false.
+-- "ratio" must be an integer of 0 or more. Default: 2.
+-- "safe" must be an integer of 0 or more. Default: 10.
+```
+
+An array with missing elements is sparse. `encode` writes `null` for the missing elements. An array is excessively sparse if all of these conditions are met:
+
+- `ratio` > 0
+- largest index > `safe`
+- largest index > number of elements * `ratio`
+
+With `ratio` = 0, no array is excessively sparse. `safe` ensures that small arrays are always encoded as arrays. An array with an index of 2^31 or more is always excessively sparse.
+
+An excessively sparse array raises an error. If `convert` is `true`, it becomes an object instead.
+
+```lua
+cjson.encode({ [3] = "data" })
+-- Returns: '[null,null,"data"]'
+
+cjson.encode_sparse_array(true)
+cjson.encode({ [1000] = "excessively sparse" })
+-- Returns: '{"1000":"excessively sparse"}'
+```
+
+The current settings are always returned. A setting is only changed if its argument is given and not `nil`.
+
+# Additions by OpenResty
+
+These functions and values do not exist in the original module by Mark Pulford.
+
+# Variables
+
+## null
+
+`decode` returns this value for JSON `null`, `encode` writes `null` for it. It is a light userdata with the value NULL.
+
+## _NAME
+
+The name of the module, `"cjson"`.
+
+## _VERSION
+
+The version of the module, `"@CJSON_VERSION@"`.
+
+# Credits and license
+
+Lua CJSON was written by Mark Pulford, this page is based on his [manual](https://kyne.au/~mark/software/lua-cjson-manual.html). [OpenResty](https://openresty.org/) maintains and extends the module.
+
+Copyright (c) 2010-2012 Mark Pulford. The module is covered by the MIT license.
+
+JSON is defined in [RFC 8259](https://www.rfc-editor.org/rfc/rfc8259) and at [json.org](https://www.json.org/).
