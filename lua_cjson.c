@@ -37,6 +37,7 @@
  */
 
 #include <assert.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -160,7 +161,9 @@ typedef struct {
     size_t offset;
     size_t length;
     int raw_type;
-    const char *raw_string;
+    /* The original string is stored in buf as well. A pointer to the Lua
+     * string could be dangling: a metamethod may remove the key. */
+    size_t raw_string_offset;
     size_t raw_string_length;
     lua_Number raw_number;
 #if LUA_VERSION_NUM >= 503
@@ -170,7 +173,8 @@ typedef struct {
 } key_entry_t;
 
 /* Stores all keys for a table when key sorting is enabled.
- * - buf: buffer holding serialized key strings
+ * - buf: buffer holding serialized key strings, followed by the original
+ *   string if it had to be escaped
  * - keys: array of key_entry_t pointing into buf
  * - size: number of keys stored
  * - capacity: allocated capacity of keys array
@@ -208,7 +212,8 @@ typedef struct {
     const char *char2escape[256];
 
     /* encode_buf is only allocated and used when
-     * encode_keep_buffer is set */
+     * encode_keep_buffer is set. Both buffers belong to the running
+     * json_encode(), see json_detach_buffers(). */
     strbuf_t encode_buf;
 
     /* encode_keybuf is only allocated and used when
@@ -459,10 +464,9 @@ static int json_cfg_encode_keep_buffer(lua_State *l)
 
     /* Init / free the buffer if the setting has changed */
     if (old_value ^ cfg->encode_keep_buffer) {
+        strbuf_free(&cfg->encode_buf);
         if (cfg->encode_keep_buffer)
             strbuf_init(&cfg->encode_buf, 0);
-        else
-            strbuf_free(&cfg->encode_buf);
     }
 
     return 1;
@@ -561,11 +565,9 @@ static int json_cfg_encode_sort_keys(lua_State *l)
 
     /* Init / free the keybuf if the setting has changed */
     if (old_value ^ cfg->encode_sort_keys) {
-        if (cfg->encode_sort_keys) {
+        keybuf_free(&cfg->encode_keybuf);
+        if (cfg->encode_sort_keys)
             keybuf_init(&cfg->encode_keybuf);
-        } else {
-            keybuf_free(&cfg->encode_keybuf);
-        }
     }
 
     return 1;
@@ -684,11 +686,74 @@ static void json_create_config(lua_State *l)
 
 /* ===== ENCODING ===== */
 
+typedef struct {
+    strbuf_t encode_buf;
+    keybuf_t encode_keybuf;
+} json_buffers_t;
+
+/* Metamethods and finalizers may call encode() or change the configuration
+ * while json_encode() is running. json_detach_buffers() must be called before
+ * every use of the Lua API which can run them, json_attach_buffers()
+ * afterwards. In between, the configuration has no buffers and a nested
+ * json_encode() allocates its own ones. */
+static void json_detach_buffers(json_config_t *cfg, json_buffers_t *saved)
+{
+    saved->encode_buf = cfg->encode_buf;
+    saved->encode_keybuf = cfg->encode_keybuf;
+    memset(&cfg->encode_buf, 0, sizeof(cfg->encode_buf));
+    memset(&cfg->encode_keybuf, 0, sizeof(cfg->encode_keybuf));
+}
+
+static void json_attach_buffers(json_config_t *cfg, json_buffers_t *saved)
+{
+    strbuf_free(&cfg->encode_buf);
+    keybuf_free(&cfg->encode_keybuf);
+    cfg->encode_buf = saved->encode_buf;
+    cfg->encode_keybuf = saved->encode_keybuf;
+}
+
+/* Free the buffers which are not kept for the next json_encode().
+ * encode_keep_buffer may have been changed since json_encode() started. */
+static void json_release_buffers(json_config_t *cfg, strbuf_t *json)
+{
+    if (json != &cfg->encode_buf || !cfg->encode_keep_buffer)
+        strbuf_free(json);
+
+    if (!cfg->encode_sort_keys ||
+        cfg->encode_keybuf.capacity > KEYBUF_DEFAULT_CAPACITY * 8)
+        keybuf_free(&cfg->encode_keybuf);
+}
+
+/* Call a function which may run Lua code. Pops the function and its
+ * arguments, pushes one result. */
+static void json_call(lua_State *l, json_config_t *cfg, strbuf_t *json,
+                      int nargs)
+{
+    json_buffers_t saved;
+    int err;
+
+    json_detach_buffers(cfg, &saved);
+    err = lua_pcall(l, nargs, 1, 0);
+    json_attach_buffers(cfg, &saved);
+
+    if (err) {
+        json_release_buffers(cfg, json);
+        lua_error(l);
+    }
+}
+
+/* t[i] with metamethods. Args: table, index */
+static int json_gettable(lua_State *l)
+{
+    lua_gettable(l, 1);
+
+    return 1;
+}
+
 static void json_encode_exception(lua_State *l, json_config_t *cfg, strbuf_t *json, int lindex,
                                   const char *reason)
 {
-    if (!cfg->encode_keep_buffer)
-        strbuf_free(json);
+    json_release_buffers(cfg, json);
     luaL_error(l, "Cannot serialise %s: %s",
                   lua_typename(l, lua_type(l, lindex)), reason);
 }
@@ -741,7 +806,7 @@ static void json_append_string(lua_State *l, json_config_t *cfg,
 static int lua_array_length(lua_State *l, json_config_t *cfg, strbuf_t *json)
 {
     double k;
-    int max;
+    double max;
     int items;
 
     max = 0;
@@ -754,7 +819,7 @@ static int lua_array_length(lua_State *l, json_config_t *cfg, strbuf_t *json)
         if (lua_type(l, -2) == LUA_TNUMBER &&
             (k = lua_tonumber(l, -2))) {
             /* Integer >= 1 ? */
-            if (floor(k) == k && k >= 1) {
+            if (floor(k) == k && k >= 1 && !isinf(k)) {
                 if (k > max)
                     max = k;
                 items++;
@@ -769,23 +834,25 @@ static int lua_array_length(lua_State *l, json_config_t *cfg, strbuf_t *json)
     }
 
     /* Encode excessively sparse arrays as objects (if enabled) */
-    if (cfg->encode_sparse_ratio > 0 &&
-        max > items * cfg->encode_sparse_ratio &&
-        max > cfg->encode_sparse_safe) {
+    if ((cfg->encode_sparse_ratio > 0 &&
+         max > (double)items * cfg->encode_sparse_ratio &&
+         max > cfg->encode_sparse_safe) ||
+        max > INT_MAX) {
         if (!cfg->encode_sparse_convert)
             json_encode_exception(l, cfg, json, -1, "excessively sparse array");
 
         return -1;
     }
 
-    return max;
+    return (int)max;
 }
 
 static void json_check_encode_depth(lua_State *l, json_config_t *cfg,
                                     int current_depth, strbuf_t *json)
 {
     /* Ensure there are enough slots free to traverse a table (key,
-     * value) and push a string for a potential error message.
+     * value), to call a metamethod (function, table, index) and to push a
+     * string for a potential error message.
      *
      * Unlike "decode", the key and value are still on the stack when
      * lua_checkstack() is called.  Hence an extra slot for luaL_error()
@@ -794,11 +861,10 @@ static void json_check_encode_depth(lua_State *l, json_config_t *cfg,
      *
      * While this won't cause a crash due to the EXTRA_STACK reserve
      * slots, it would still be an improper use of the API. */
-    if (current_depth <= cfg->encode_max_depth && lua_checkstack(l, 3))
+    if (current_depth <= cfg->encode_max_depth && lua_checkstack(l, 5))
         return;
 
-    if (!cfg->encode_keep_buffer)
-        strbuf_free(json);
+    json_release_buffers(cfg, json);
 
     luaL_error(l, "Cannot serialise, excessive nesting (%d)",
                current_depth);
@@ -838,15 +904,14 @@ static void json_append_array(lua_State *l, json_config_t *cfg, int current_dept
         if (cfg->encode_indent)
             json_append_newline_and_indent(json, cfg, current_depth);
 
-        if (raw) {
-            lua_rawgeti(l, -1, i);
-        } else {
-#if LUA_VERSION_NUM >= 503
-            lua_geti(l, -1, i);
-#else
+        lua_rawgeti(l, -1, i);
+        if (!raw && lua_isnil(l, -1)) {
+            /* Only missing elements can have a metamethod (__index) */
+            lua_pop(l, 1);
+            lua_pushcfunction(l, json_gettable);
+            lua_pushvalue(l, -2);
             lua_pushinteger(l, i);
-            lua_gettable(l, -2);
-#endif
+            json_call(l, cfg, json, 2);
         }
 
         err = json_append_data(l, cfg, current_depth, json);
@@ -952,7 +1017,7 @@ static const char *key_entry_sort_string(const key_entry_t *key,
 {
     if (key->raw_type == LUA_TSTRING) {
         *length = key->raw_string_length;
-        return key->raw_string;
+        return key->buf->buf + key->raw_string_offset;
     }
 
     *length = key->length;
@@ -1023,8 +1088,11 @@ static void json_append_object(lua_State *l, json_config_t *cfg,
     int comma, keytype, json_pos, err;
     int has_items = 0;
     keybuf_t *keybuf;
+    json_buffers_t saved;
+    const char *raw_string;
     key_entry_t key_entry;
     key_entry_t *current_key;
+    size_t raw_length;
     size_t init_keybuf_size;
     size_t init_keybuf_length;
     size_t keys_count;
@@ -1038,6 +1106,8 @@ static void json_append_object(lua_State *l, json_config_t *cfg,
     comma = 0;
     if (cfg->encode_sort_keys) {
         keybuf = &cfg->encode_keybuf;
+        if (!strbuf_allocated(&keybuf->buf))
+            keybuf_init(keybuf);
         init_keybuf_size = keybuf->size;
         init_keybuf_length = strbuf_length(&keybuf->buf);
 
@@ -1053,7 +1123,7 @@ static void json_append_object(lua_State *l, json_config_t *cfg,
             key_entry.raw_type = keytype;
 
             if (keytype == LUA_TSTRING) {
-                key_entry.raw_string = lua_tolstring(l, -2,
+                raw_string = lua_tolstring(l, -2,
                         &key_entry.raw_string_length);
                 json_append_string_contents(l, cfg, &keybuf->buf, -2);
             } else if (keytype == LUA_TNUMBER) {
@@ -1071,6 +1141,15 @@ static void json_append_object(lua_State *l, json_config_t *cfg,
             }
 
             key_entry.length = strbuf_length(&keybuf->buf) - key_entry.offset;
+            key_entry.raw_string_offset = key_entry.offset;
+            if (keytype == LUA_TSTRING &&
+                key_entry.length != key_entry.raw_string_length) {
+                /* Escaped, every escape sequence is longer than the
+                 * character it replaces */
+                key_entry.raw_string_offset = strbuf_length(&keybuf->buf);
+                strbuf_append_mem(&keybuf->buf, raw_string,
+                                  key_entry.raw_string_length);
+            }
             keybuf->keys[keybuf->size++] = key_entry;
             lua_pop(l, 1);
         }
@@ -1100,8 +1179,10 @@ static void json_append_object(lua_State *l, json_config_t *cfg,
                 strbuf_append_char(json, ' ');
 
             if (current_key->raw_type == LUA_TSTRING) {
-                lua_pushlstring(l, current_key->raw_string,
-                                current_key->raw_string_length);
+                raw_string = key_entry_sort_string(current_key, &raw_length);
+                json_detach_buffers(cfg, &saved);
+                lua_pushlstring(l, raw_string, raw_length);
+                json_attach_buffers(cfg, &saved);
             } else {
 #if LUA_VERSION_NUM >= 503
                 if (current_key->raw_number_is_integer)
@@ -1178,7 +1259,10 @@ static int json_append_data(lua_State *l, json_config_t *cfg,
     int len;
     int as_array = 0;
     int has_metatable;
+    int has_len;
     int raw = 1;
+    lua_Number number;
+    json_buffers_t saved;
 
     switch (lua_type(l, -1)) {
     case LUA_TSTRING:
@@ -1210,11 +1294,18 @@ static int json_append_data(lua_State *l, json_config_t *cfg,
             } else {
                 raw = 0;
                 lua_pop(l, 2);
-                if (luaL_getmetafield(l, -1, "__len")) {
+                json_detach_buffers(cfg, &saved);
+                has_len = luaL_getmetafield(l, -1, "__len");
+                json_attach_buffers(cfg, &saved);
+                if (has_len) {
                     lua_pushvalue(l, -2);
-                    lua_call(l, 1, 1);
-                    len = lua_tonumber(l, -1);
+                    json_call(l, cfg, json, 1);
+                    number = lua_tonumber(l, -1);
                     lua_pop(l, 1);
+                    if (number > INT_MAX)
+                        json_encode_exception(l, cfg, json, -1,
+                                              "array too long");
+                    len = number > 0 ? (int)number : 0;
                     as_array = 1;
                 }
             }
@@ -1252,13 +1343,15 @@ static int json_append_data(lua_State *l, json_config_t *cfg,
     case LUA_TLIGHTUSERDATA:
         if (lua_touserdata(l, -1) == NULL) {
             strbuf_append_mem(json, "null", 4);
+            break;
         } else if (lua_touserdata(l, -1) == json_lightudata_mask(&json_array)) {
             json_append_array(l, cfg, current_depth, json, 0, 1);
+            break;
         }
-        break;
+        /* fall through */
     default:
         /* Remaining types (LUA_TFUNCTION, LUA_TUSERDATA, LUA_TTHREAD,
-         * and LUA_TLIGHTUSERDATA) cannot be serialised */
+         * and other values of LUA_TLIGHTUSERDATA) cannot be serialised */
         if (cfg->encode_skip_unsupported_value_types) {
             return 1;
         } else {
@@ -1285,33 +1378,25 @@ static int json_encode(lua_State *l)
         encode_buf = &local_encode_buf;
         strbuf_init(encode_buf, 0);
     } else {
-        /* Reuse existing buffer */
+        /* Reuse existing buffer. A nested call has none, see
+         * json_detach_buffers() */
         encode_buf = &cfg->encode_buf;
-        strbuf_reset(encode_buf);
+        if (!strbuf_allocated(encode_buf))
+            strbuf_init(encode_buf, 0);
+        else
+            strbuf_reset(encode_buf);
     }
 
-    if (cfg->encode_sort_keys) {
-        /* Reuse existing keybuf */
-        if (!strbuf_allocated(&cfg->encode_keybuf.buf))
-            keybuf_init(&cfg->encode_keybuf);
-        else
-            strbuf_reset(&cfg->encode_keybuf.buf);
-        cfg->encode_keybuf.size = 0;
-    }
+    /* Reuse existing keybuf, json_append_object() allocates it */
+    strbuf_reset(&cfg->encode_keybuf.buf);
+    cfg->encode_keybuf.size = 0;
 
     json_append_data(l, cfg, 0, encode_buf);
     json = strbuf_string(encode_buf, &len);
 
     lua_pushlstring(l, json, len);
 
-    if (!cfg->encode_keep_buffer)
-        strbuf_free(encode_buf);
-
-    /* Free keybuf if it is too large */
-    if (cfg->encode_sort_keys &&
-        cfg->encode_keybuf.capacity > KEYBUF_DEFAULT_CAPACITY*8) {
-        keybuf_free(&cfg->encode_keybuf);
-    }
+    json_release_buffers(cfg, encode_buf);
 
     return 1;
 }
@@ -1581,9 +1666,18 @@ static int json_is_invalid_number(json_parse_t *json)
 static void json_next_number_token(json_parse_t *json, json_token_t *token)
 {
     char *endptr;
+    int overflow = 0;
     long long tmpval = strtoll(json->ptr, &endptr, 10);
+
+    if (tmpval == LLONG_MAX || tmpval == LLONG_MIN) {
+        /* The limit itself, or a number which does not fit into 64 bits? */
+        errno = 0;
+        strtoll(json->ptr, &endptr, 10);
+        overflow = (errno == ERANGE);
+    }
+
     if (json->ptr == endptr || *endptr == '.' || *endptr == 'e' ||
-        *endptr == 'E' || *endptr == 'x') {
+        *endptr == 'E' || *endptr == 'x' || overflow) {
         token->type = T_NUMBER;
         token->value.number = fpconv_strtod(json->ptr, &endptr);
         if (json->ptr == endptr) {

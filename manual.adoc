@@ -261,6 +261,10 @@ decoded and other bytes will be passed transparently. UTF-8 characters
 are not validated during decoding and should be checked elsewhere if
 required.
 
+With Lua 5.3 or later, numbers without fraction and exponent are decoded
+as integers. Integers which do not fit into 64 bits become floats, like
+with +tonumber+.
+
 JSON +null+ will be converted to a NULL +lightuserdata+ value. This can
 be compared with +cjson.null+ for convenience.
 
@@ -392,10 +396,13 @@ a JSON array or an object. A Lua table with only positive integer keys
 of type +number+ will be encoded as a JSON array. All other tables will
 be encoded as a JSON object.
 
-Lua CJSON does not use metamethods when serialising tables.
+Lua CJSON uses the following metamethods when serialising tables:
 
-- +rawget+ is used to iterate over Lua arrays
-- +next+ is used to iterate over Lua objects
+- A table with +__len+ is encoded as a JSON array of this length
+- +__index+ provides the missing elements of a JSON array
+
+All other metamethods are ignored, +next+ is used to iterate over Lua
+objects. Metamethods and finalizers may call +cjson.encode+ themselves.
 
 Lua arrays with missing entries (_sparse arrays_) may optionally be
 encoded in several different ways. Refer to
@@ -559,6 +566,9 @@ met:
 - +ratio+ > +0+
 - _maximum_index_ > +safe+
 - _maximum_index_ > _item_count_ * +ratio+
+
+An array with a _maximum_index_ of 2^31^ or more is always excessively
+sparse.
 
 Lua CJSON will never consider an array to be _excessively sparse_ when
 +ratio+ = +0+. The +safe+ limit ensures that small Lua arrays are always
