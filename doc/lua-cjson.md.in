@@ -55,7 +55,7 @@ file:close()
 
 OneLuaPro corrects some errors of version @CJSON_VERSION@. Scripts that also run with a module from another source should not rely on this:
 
-- Several [lanes](../lanes/index.html) can use the module at the same time. The original module can crash if it is built without support for threads.
+- Several [lanes](../lanes/lanes.html) can use the module at the same time. The original module can crash if it is built without support for threads.
 - Integers which do not fit into 64 bits are decoded as floats. The original module returns the largest or smallest integer instead.
 - A light userdata other than `cjson.null` and `cjson.empty_array` is an error. The original module writes invalid JSON.
 - An index of 2^31 or more makes an array excessively sparse, see [encode_sparse_array](#encode_sparse_array). The original module can lose values.
